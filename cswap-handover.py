@@ -179,8 +179,29 @@ def session_cwd(path: Path) -> str:
     raise HandoverError(f"can't tell which folder session {path.stem} ran in")
 
 
-def session_mode(path: Path) -> str | None:
-    """The permission mode the session was last in, or None if its transcript doesn't say."""
+def session_mode(session: str) -> str | None:
+    """The permission mode the session is in, or None if nothing says."""
+    # /handover runs inside the session: the app names it in the environment, and that
+    # window's own record has the current mode.
+    ids = [os.environ.get(f"CLAUDE_CODE_{k}") for k in ("ACCOUNT_UUID", "ORGANIZATION_UUID", "HOST_SESSION_ID")]
+    if all(ids):
+        for w in WINDOWS:
+            try:
+                record = json.loads(data_dir(w).joinpath("claude-code-sessions", *ids[:2], f"{ids[2]}.json").read_text())
+            except (OSError, ValueError):
+                continue
+            if record.get("cliSessionId") == session and record.get("permissionMode") in MODES:
+                return record["permissionMode"]
+    # Otherwise the last mode in the transcript. It can be another window's, as all accounts
+    # share it. A session that changed folders has several, and the newest may name no mode.
+    paths = [Path(p) for p in glob.glob(str(PROJECTS / "*" / f"{session}.jsonl"))]
+    for path in sorted(paths, key=lambda p: p.stat().st_mtime, reverse=True):
+        if mode := transcript_mode(path):
+            return mode
+    return None
+
+
+def transcript_mode(path: Path) -> str | None:
     mode = None
     with path.open("rb") as f:
         for line in f:
@@ -417,7 +438,7 @@ def main() -> int:
 
         if args.after_turn:
             wait_until_quiet(path)
-        mode = session_mode(path)  # read before the session continues elsewhere
+        mode = session_mode(session)  # read before the session continues elsewhere
         reminder = None
         if args.terminal or args.remote:
             result = to_terminal(account, session, cwd, mode, remote=args.remote)
