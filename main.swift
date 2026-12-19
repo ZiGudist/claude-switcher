@@ -38,10 +38,16 @@ func bundleVersion(_ appPath: String) -> String? {
     NSDictionary(contentsOfFile: appPath + "/Contents/Info.plist")?["CFBundleVersion"] as? String
 }
 
-/// The copy exists, matches Claude.app's version and still has its badge
-/// (Claude's own updater replaces the whole bundle, dropping the badge).
+func isNewer(_ version: String?, than other: String?) -> Bool {
+    guard let version else { return false }
+    guard let other else { return true }
+    return version.compare(other, options: .numeric) == .orderedDescending
+}
+
+/// The copy exists, isn't older than Claude.app and still has its badge (Claude's own updater
+/// replaces the whole bundle, dropping the badge). A copy can be newer: it updates itself too.
 func isCurrent(_ copy: BadgedCopy) -> Bool {
-    guard let source = bundleVersion(claudeAppPath), bundleVersion(copy.path) == source else { return false }
+    guard let version = bundleVersion(copy.path), !isNewer(bundleVersion(claudeAppPath), than: version) else { return false }
     return FileManager.default.fileExists(atPath: copy.path + "/Icon\r")
 }
 
@@ -83,15 +89,20 @@ func badgedIcon(_ text: String) -> NSImage? {
     return image
 }
 
-/// Copies Claude.app to `copy.path` and gives the copy its badged icon.
+/// Copies Claude.app to `copy.path` and gives the copy its badged icon. A copy that has already
+/// updated itself to the same or a newer version is only badged again, never taken back.
 /// Built under a temporary name and badged before it is ever launched.
 func build(_ copy: BadgedCopy) throws {
     let fm = FileManager.default
-    guard fm.fileExists(atPath: claudeAppPath) else { throw CopyError("Claude isn't installed in /Applications") }
+    let source = isNewer(bundleVersion(claudeAppPath), than: bundleVersion(copy.path)) ? claudeAppPath : copy.path
+    guard fm.fileExists(atPath: source) else { throw CopyError("Claude isn't installed in /Applications") }
+    guard !runningClaudes().contains(where: { $0.bundleURL?.path == copy.path }) else {
+        throw CopyError("\(copy.path) is still open")
+    }
     let staging = copy.path + ".building"
     try? fm.removeItem(atPath: staging)
     do {
-        try fm.copyItem(atPath: claudeAppPath, toPath: staging)
+        try fm.copyItem(atPath: source, toPath: staging)
         guard let icon = badgedIcon(copy.badge), NSWorkspace.shared.setIcon(icon, forFile: staging) else {
             throw CopyError("Couldn't set the badged icon")
         }
@@ -154,9 +165,35 @@ func dataDir(of pid: pid_t) -> String? {
     return nil
 }
 
+func runningClaudes() -> [NSRunningApplication] {
+    NSRunningApplication.runningApplications(withBundleIdentifier: claudeBundleID).filter { !$0.isTerminated }
+}
+
+/// The profile whose badged copy this Claude runs from (nil = the regular Claude.app).
+func owner(of app: NSRunningApplication) -> Profile? {
+    guard let path = app.bundleURL?.path else { return nil }
+    return profiles.first { $0.copy?.path == path }
+}
+
+/// A badged copy running without its own account's data folder. Claude's updater causes this: it
+/// restarts the copy it updated without `--user-data-dir`, so the copy comes up as a second window
+/// on the regular Claude's account.
+func isMisplaced(_ app: NSRunningApplication) -> Bool {
+    guard let profile = owner(of: app), let path = app.bundleURL?.path,
+          arguments(of: app.processIdentifier).first?.hasPrefix(path + "/") == true  // arguments were readable
+    else { return false }
+    return dataDir(of: app.processIdentifier) != profile.dataDir
+}
+
 func runningInstance(for profile: Profile) -> NSRunningApplication? {
-    NSRunningApplication.runningApplications(withBundleIdentifier: claudeBundleID)
-        .first { !$0.isTerminated && dataDir(of: $0.processIdentifier) == profile.dataDir }
+    runningClaudes().first { !isMisplaced($0) && dataDir(of: $0.processIdentifier) == profile.dataDir }
+}
+
+/// Misplaced copies to close before opening `profile`: its own copy, or one showing its account.
+func misplacedInstances(blocking profile: Profile) -> [NSRunningApplication] {
+    runningClaudes().filter {
+        isMisplaced($0) && (owner(of: $0)?.title == profile.title || dataDir(of: $0.processIdentifier) == profile.dataDir)
+    }
 }
 
 func hasVisibleWindow(_ pid: pid_t) -> Bool {
@@ -235,6 +272,56 @@ func launch(_ profile: Profile) {
     }
 }
 
+func warn(_ message: String, _ detail: String) {
+    let alert = NSAlert()
+    alert.messageText = message
+    alert.informativeText = detail
+    NSApp.activate()
+    alert.runModal()
+}
+
+/// Asks the apps to quit and waits until they have. Never forces them: one may be showing a question.
+func quit(_ apps: [NSRunningApplication], waited: Int = 0, then done: @escaping (Bool) -> Void) {
+    let open = apps.filter { !$0.isTerminated }
+    guard !open.isEmpty else { return done(true) }
+    guard waited < 30 else { return done(false) }
+    if waited % 5 == 0 { open.forEach { $0.terminate() } }   // again later: an app still starting up can miss it
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { quit(open, waited: waited + 1, then: done) }
+}
+
+/// How recently a misplaced copy must have started to be closed without asking. An older one may
+/// have work running in it, so it stays until its profile is picked from the menu.
+let justStarted: TimeInterval = 120
+private var reopened: [String: Date] = [:]
+
+func reopenedRecently(_ profile: Profile) -> Bool {
+    reopened[profile.title].map { Date().timeIntervalSince($0) < 60 } ?? false
+}
+
+/// Closes the misplaced copies and opens `profile` with its own account.
+func reopen(_ profile: Profile, closing apps: [NSRunningApplication]) {
+    reopened[profile.title] = Date()
+    quit(apps) { closed in
+        guard closed else {
+            warn("Couldn't close the extra Claude window",
+                 "Quit it yourself, then open \(profile.title) from Claude Switcher.")
+            return
+        }
+        if runningInstance(for: profile) == nil { launch(profile) }
+    }
+}
+
+/// Puts a badged copy that has just started on the wrong account back on its own.
+func reopenIfMisplaced(_ app: NSRunningApplication) {
+    guard app.bundleIdentifier == claudeBundleID, !app.isTerminated, isMisplaced(app), let profile = owner(of: app),
+          let started = app.launchDate, Date().timeIntervalSince(started) < justStarted else { return }
+    let path = profile.appPath
+    DispatchQueue.global(qos: .utility).async { unregister(path) }   // the updater's restart registered it
+    // Once a minute at most, so an updater that keeps restarting it can't cause a loop.
+    guard !reopenedRecently(profile) else { return }
+    reopen(profile, closing: [app])
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let loginItem = NSMenuItem(title: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
@@ -247,11 +334,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 unregister(copy.path)
             }
         }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            reopenIfMisplaced(app)
+        }
+        runningClaudes().forEach(reopenIfMisplaced)   // macOS may have reopened a copy before this app started
         // On a Mac that stays on for Remote Control, bring every account's window back after a restart.
         if UserDefaults.standard.bool(forKey: openAllKey) {
             for (n, profile) in profiles.enumerated() {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3 + Double(n) * 4) {
-                    if runningInstance(for: profile) == nil { launch(profile) }
+                    if runningInstance(for: profile) == nil, !reopenedRecently(profile),
+                       misplacedInstances(blocking: profile).isEmpty { launch(profile) }
                 }
             }
         }
@@ -294,9 +388,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let profile = profiles[sender.tag]
         if let app = runningInstance(for: profile) {
             focus(app)
-        } else {
-            launch(profile)
+            return
         }
+        let misplaced = misplacedInstances(blocking: profile)
+        guard !misplaced.isEmpty else {
+            launch(profile)
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Close the extra Claude window first?"
+        alert.informativeText = "A Claude update restarted one of your account windows on the wrong account. "
+            + "Closing it stops any work still running in it, then \(profile.title) opens."
+        alert.addButton(withTitle: "Close and Open")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate()
+        if alert.runModal() == .alertFirstButtonReturn { reopen(profile, closing: misplaced) }
     }
 
     @objc private func toggleLogin() {
@@ -321,6 +427,9 @@ if CommandLine.arguments.contains("--check") {
         let copy = profile.copy.map { isCurrent($0) ? " · badged copy ready" : " · badged copy missing or out of date" } ?? ""
         print("\(profile.title): \(state)\(copy)")
     }
+    for app in runningClaudes() where isMisplaced(app) {
+        print("On the wrong account: \(app.processIdentifier) (\(app.bundleURL?.path ?? "?"))")
+    }
     print("claude:// links open: \(claudeLinkHandler())")
     exit(0)
 }
@@ -332,6 +441,11 @@ if CommandLine.arguments.contains("--prepare") {
     }
     exit(0)
 }
+
+// Apps opened from here inherit this environment. Installed from a Claude Code session, it would
+// carry that session's own settings (its account folder among them) into every account's window.
+for name in ProcessInfo.processInfo.environment.keys
+where ["CLAUDE", "ANTHROPIC_", "GHOSTEX_"].contains(where: name.hasPrefix) { unsetenv(name) }
 
 let app = NSApplication.shared
 let delegate = AppDelegate()
